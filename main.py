@@ -12,6 +12,7 @@ The UI thread never runs OpenCV / MediaPipe; frames travel through latest-wins m
 """
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -23,7 +24,9 @@ from kivy.config import Config                                       # noqa: E40
 from kivy.utils import platform, get_color_from_hex                  # noqa: E402
 
 IS_ANDROID = platform == "android"
-if not IS_ANDROID:
+if IS_ANDROID:
+    Config.set("graphics", "maxfps", "30")          # the camera delivers <= 30 FPS: do not redraw the UI 60x/s
+else:
     Config.set("graphics", "width", "414")
     Config.set("graphics", "height", "860")
     Config.set("graphics", "resizable", "0")
@@ -41,7 +44,9 @@ from kivy.graphics.texture import Texture                            # noqa: E40
 from kivy.metrics import dp                                          # noqa: E402
 from kivy.properties import (AliasProperty, BooleanProperty, ListProperty,     # noqa: E402
                              NumericProperty, ObjectProperty, StringProperty)
+from kivy.uix.anchorlayout import AnchorLayout                       # noqa: E402
 from kivy.uix.behaviors import ButtonBehavior                        # noqa: E402
+from kivy.uix.boxlayout import BoxLayout                             # noqa: E402
 from kivy.uix.floatlayout import FloatLayout                         # noqa: E402
 from kivy.uix.label import Label                                     # noqa: E402
 from kivy.uix.screenmanager import Screen                            # noqa: E402
@@ -53,6 +58,7 @@ from recorder import create_recorder                                 # noqa: E40
 
 log = logging.getLogger("invisibility.app")
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+LEVELS = (1280, 960, 640)       # camera long side per quality level (index 0 = best, governor only steps down)
 
 
 def asset(*parts):
@@ -92,36 +98,51 @@ STR = {
     "retry": "تلاش دوباره",
     "open_settings": "تنظیمات برنامه",
     "fatal": "خطای غیرمنتظره رخ داد. برنامه را دوباره باز کنید.",
+    "cam_fail": "دوربین باز نشد. برنامه را ببندید و دوباره باز کنید.",
     "state_invisible": "نامرئی",
     "state_visible": "مرئی",
     "state_manual": "(دستی)",
-    "hint_calibrate": "از جلوی دوربین کنار بروید تا پس~زمینه ثبت شود",
-    "hint_ready": "مشت کنید تا نامرئی شوید؛ دست را باز کنید تا ظاهر شوید",
-    "hint_manual": "حالت سازگار: برای نامرئی شدن دکمهٔ «نامرئی شو» را بزنید",
+    "coach_calibrate": "یک قدم کنار بروید تا پس~زمینه ثبت شود",
+    "coach_ready": "مشت کنید تا نامرئی شوید",
+    "coach_open_seen": "دست باز دیده شد؛ حالا مشت کنید",
+    "coach_fist_seen": "مشت دیده شد",
+    "coach_other": "دستتان دیده شد؛ انگشتان را کامل ببندید یا کامل باز کنید",
+    "coach_invisible": "نامرئی شدید؛ دست را باز کنید تا ظاهر شوید",
+    "coach_manual": "تشخیص دست در دسترس نیست؛ دکمهٔ «نامرئی شو» را بزنید",
+    "coach_wait": "از جلوی دوربین کنار بروید؛ ثبت پس~زمینه تا %s ثانیهٔ دیگر",
+    "coach_learn": "در حال ثبت پس~زمینه؛ ثابت بمانید",
     "rec_saved": "ویدیو در گالری ذخیره شد",
     "rec_failed": "ضبط ویدیو انجام نشد",
     "rec_discarded": "ویدیو خیلی کوتاه بود و ذخیره نشد",
     "rec_no_audio": "میکروفون در دسترس نیست؛ بدون صدا ضبط می~شود",
-    "bg_reset": "پس~زمینه دوباره ثبت می~شود؛ از جلوی دوربین کنار بروید",
+    "bg_reset": "پس~زمینه دوباره ثبت می~شود؛ یک قدم کنار بروید",
     "cam_moved": "دوربین حرکت کرد؛ پس~زمینه دوباره ثبت می~شود",
-    "quality_down": "برای روانی بیشتر، کیفیت به ۷۲۰p کاهش یافت",
-    "backend_classic": "مدل هوش مصنوعی بارگذاری نشد؛ حالت سازگار فعال است",
-    "orient_title": "جهت تصویر",
+    "quality_down": "برای روانی بیشتر، کیفیت تصویر کمی کاهش یافت",
+    "backend_classic": "تشخیص دست در دسترس نیست؛ از دکمهٔ «نامرئی شو» استفاده کنید",
+    "manual_hide": "نامرئی شو",
+    "manual_show": "ظاهر شو",
+    "sheet_title": "تنظیمات و راهنما",
+    "help": "نمایش راهنمای استفاده",
     "orient_rotate": "چرخش ۹۰ درجه",
     "orient_mirror": "آینه~ای (چپ و راست)",
     "orient_flip": "وارونگی عمودی",
     "close": "بستن",
-    "orient_hint": "اگر تصویر کج یا وارونه است، از دکمهٔ تنظیمات (بالا) جهت را اصلاح کنید",
-    "orient_q": "جهت تصویر درست است؟",
-    "orient_yes": "بله، درست است",
-    "orient_no": "نه، بچرخان",
-    "manual_hide": "نامرئی شو",
-    "manual_show": "ظاهر شو",
-    "cam_fail": "دوربین باز نشد. برنامه را ببندید و دوباره باز کنید.",
+    "cap_bg": "ثبت پس~زمینه",
+    "cap_flip": "چرخش دوربین",
+    "cap_rec": "ضبط ویدیو",
+    "cap_stop": "توقف",
+    "onb_title": "طرز استفاده",
+    "onb_1": "۱) گوشی را ثابت نگه دارید و یک قدم از جلوی دوربین کنار بروید تا پس~زمینه ثبت شود.",
+    "onb_2": "۲) برگردید و دستتان را مشت کنید؛ بعد از چند لحظه نامرئی می~شوید.",
+    "onb_3": "۳) دست را کامل باز کنید تا دوباره ظاهر شوید.",
+    "onb_4": "اگر تصویر کج بود، از تنظیمات (بالا، سمت چپ) گزینهٔ چرخش را بزنید.",
+    "onb_start": "شروع",
 }
 
 
 def T(key, wrap=0):
+    """Persian string ready for a Kivy Label. `wrap` = max characters per line (explicit line
+    breaks are inserted BEFORE shaping, Kivy's own wrapping would break the RTL order)."""
     text = STR[key].replace("~", "\u200c")
     return fa_wrap(text, wrap) if wrap else fa(text)
 
@@ -129,11 +150,53 @@ def T(key, wrap=0):
 # --------------------------------------------------------------------------- #
 # small widgets (their canvas lives in invisibility.kv)
 # --------------------------------------------------------------------------- #
-class RoundedCard(FloatLayout):
+class RoundedCard(BoxLayout):
+    """A card whose children are laid out INSIDE it (BoxLayout)."""
     bg_color = ListProperty([0.12, 0.16, 0.23, 0.9])
     border_color = ListProperty([1, 1, 1, 0.07])
     radius = NumericProperty(dp(18))
     shadow = NumericProperty(1.0)
+
+
+class Panel(RoundedCard):
+    """A card that lets touches fall through while it is invisible (opacity ~ 0)."""
+
+    def on_touch_down(self, touch):
+        if self.opacity < 0.05:
+            return False
+        return super().on_touch_down(touch)
+
+    def on_touch_move(self, touch):
+        if self.opacity < 0.05:
+            return False
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        if self.opacity < 0.05:
+            return False
+        return super().on_touch_up(touch)
+
+
+class Overlay(AnchorLayout):
+    """Full-screen layer: swallows touches while visible, pass-through when invisible."""
+
+    def on_touch_down(self, touch):
+        if self.opacity < 0.05:
+            return False
+        super().on_touch_down(touch)
+        return True
+
+    def on_touch_move(self, touch):
+        if self.opacity < 0.05:
+            return False
+        super().on_touch_move(touch)
+        return True
+
+    def on_touch_up(self, touch):
+        if self.opacity < 0.05:
+            return False
+        super().on_touch_up(touch)
+        return True
 
 
 class IconButton(ButtonBehavior, FloatLayout):
@@ -293,12 +356,8 @@ class AndroidKivyCamera:
         finally:
             cam.release()
         time.sleep(0.12)                                    # let the camera HAL settle
-        wide = [c for c in cand if max(c) >= 1280] or cand
-
-        def score(c):
-            long_, short = max(c), min(c)
-            return (abs(long_ / float(short) - 16 / 9.0) > 0.06, abs(long_ - target_long), -long_)
-        w, h = min(wide, key=score)
+        wide = [c for c in cand if abs(max(c) / float(min(c)) - 16 / 9.0) < 0.08] or cand
+        w, h = min(wide, key=lambda c: (abs(max(c) - target_long), -max(c)))
         return (max(w, h), min(w, h))                       # landscape like the sensor
 
     def open(self, facing, target_long):
@@ -343,7 +402,7 @@ class AndroidKivyCamera:
         that we never use.  Falls back to the stock start() if the provider differs."""
         cam = self._cam
         try:
-            cam.fps = 60.0                                    # latch new camera frames sooner
+            cam.fps = 30.0
             cam.stopped = False
             cam._android_camera.startPreview()
             Clock.unschedule(cam._update)
@@ -509,21 +568,56 @@ class OrientationStore:
         self.data[facing] = o
         self.save()
 
+    @staticmethod
+    def _slow(img, rot, mirror, vflip):
+        if vflip:
+            img = cv2.flip(img, 0)
+        rot = int(rot) % 360
+        if rot == 90:
+            img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+        elif rot == 180:
+            img = cv2.rotate(img, cv2.ROTATE_180)
+        elif rot == 270:
+            img = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        if mirror:
+            img = cv2.flip(img, 1)
+        return img
+
+    _FAST = {
+        "id": lambda a: a,
+        "r90": lambda a: cv2.rotate(a, cv2.ROTATE_90_CLOCKWISE),
+        "r180": lambda a: cv2.flip(a, -1),
+        "r270": lambda a: cv2.rotate(a, cv2.ROTATE_90_COUNTERCLOCKWISE),
+        "fh": lambda a: cv2.flip(a, 1),
+        "fv": lambda a: cv2.flip(a, 0),
+        "tr": lambda a: cv2.transpose(a),
+        "atr": lambda a: cv2.flip(cv2.transpose(a), -1),
+    }
+    _PLANS = {}
+
+    @classmethod
+    def _plan(cls, rot, mirror, vflip):
+        """The orientation (up to 3 steps) always equals ONE of 8 image symmetries - find it once,
+        then every frame needs a single pass instead of up to three."""
+        key = (int(rot) % 360, bool(mirror), bool(vflip))
+        plan = cls._PLANS.get(key)
+        if plan is None:
+            probe = np.arange(6, dtype=np.uint8).reshape(2, 3)
+            want = cls._slow(probe, *key)
+            plan = "slow"
+            for name, fn in cls._FAST.items():
+                got = fn(probe)
+                if got.shape == want.shape and np.array_equal(got, want):
+                    plan = name
+                    break
+            cls._PLANS[key] = plan
+        return plan
+
     def apply(self, rgb, facing):
         o = self.get(facing)
-        if o["vflip"]:
-            rgb = cv2.flip(rgb, 0)
-        rot = int(o["rot"]) % 360
-        if rot == 90:
-            rgb = cv2.rotate(rgb, cv2.ROTATE_90_CLOCKWISE)
-        elif rot == 180:
-            rgb = cv2.rotate(rgb, cv2.ROTATE_180)
-        elif rot == 270:
-            rgb = cv2.rotate(rgb, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        if o["mirror"]:
-            rgb = cv2.flip(rgb, 1)
-        return np.ascontiguousarray(rgb)
-
+        plan = self._plan(o["rot"], o["mirror"], o["vflip"])
+        out = self._slow(rgb, o["rot"], o["mirror"], o["vflip"]) if plan == "slow" else self._FAST[plan](rgb)
+        return out if out.flags["C_CONTIGUOUS"] else np.ascontiguousarray(out)
 
 # --------------------------------------------------------------------------- #
 # processing thread
@@ -598,7 +692,8 @@ class InvisibilityApp(App):
     status_text = StringProperty("")
     error_mode = BooleanProperty(False)
     fps_text = StringProperty("")
-    hint_text = StringProperty("")
+    coach_text = StringProperty("")
+    coach_icon = StringProperty("")
     state_text = StringProperty("")
     state_icon = StringProperty("")
     state_color = ListProperty([0.06, 0.09, 0.16, 0.74])
@@ -607,12 +702,13 @@ class InvisibilityApp(App):
     toast_text = StringProperty("")
     toast_opacity = NumericProperty(0.0)
     sheet_open = NumericProperty(0.0)
+    onboard_open = NumericProperty(0.0)
     recording = BooleanProperty(False)
     busy = BooleanProperty(False)
-    orient_card_open = NumericProperty(0.0)
     diag_text = StringProperty("")
     classic_mode = BooleanProperty(False)
     manual_text = StringProperty("")
+    rec_caption = StringProperty("")
 
     # -- helpers used from KV ---------------------------------------------------
     def t(self, key):
@@ -621,21 +717,26 @@ class InvisibilityApp(App):
     def asset(self, *parts):
         return asset(*parts)
 
+    def tw(self, key, width):
+        return T(key, width)
+
     # -- lifecycle ---------------------------------------------------------------
     def on_start(self):
         self.engine = None
         self.pipeline = None
         self.camera = (AndroidKivyCamera if IS_ANDROID else DesktopCamera)(None)
         self.facing = "back" if IS_ANDROID else "front"
-        self.tier = 0
-        self.target_long = 1920
+        self.level = 1
+        self.target_long = LEVELS[self.level]
         self.perm_audio = True
         self._tex = None
+        self._preview = None
         self._switching = False
         self._last_hud = 0.0
         self._last_inv = None
         self._first_frame = False
         self._ready_since = None
+        self._state_since = time.monotonic()
         self._calib_start = time.monotonic()
         self._low_fps = 0
         self._cam_open_t = 0.0
@@ -643,11 +744,11 @@ class InvisibilityApp(App):
         self._toast_ev = None
         self._tick_ev = None
         self._gov_ev = None
-        self._orient_k = 0
         self._classic = False
         self._timer_stamp = 0.0
         self.bench_ms = None
         self.manual_text = T("manual_hide")
+        self.rec_caption = T("cap_rec")
         os.makedirs(self.user_data_dir, exist_ok=True)
         self.orient = OrientationStore(os.path.join(self.user_data_dir, "settings.json"))
         self.state_icon = asset("icons", "hand.png")
@@ -753,23 +854,27 @@ class InvisibilityApp(App):
         self._set_status("boot_models")
         threading.Thread(target=self._init_engine, name="engine-init", daemon=True).start()
 
-    def _choose_resolution(self):
-        """1080p only when this phone's measured per-frame cost leaves headroom for 30 FPS."""
+    def _choose_level(self):
+        """Working resolution from a quick on-device benchmark - the pipeline is CPU bound, so a
+        smaller picture is the only way to a smooth preview on a mid-range phone."""
         self.bench_ms = None
         if not IS_ANDROID:
-            self.tier, self.target_long = 1, 1280
-            return
-        ms = ae.benchmark_pipeline(1920, 1080)
-        self.bench_ms = ms
-        if ms is not None and ms <= 26.0:
-            self.tier, self.target_long = 0, 1920
+            self.level = 1
         else:
-            self.tier, self.target_long = 1, 1280
-        log.info("benchmark 1080p: %s ms -> %s", ms, "1080p" if self.tier == 0 else "720p")
+            ms = ae.benchmark_pipeline(960, 540)
+            self.bench_ms = ms
+            if ms is None or ms > 19.0:
+                self.level = 2
+            elif ms <= 7.0:
+                self.level = 0
+            else:
+                self.level = 1
+        self.target_long = LEVELS[self.level]
+        log.info("benchmark 540p: %s ms -> level %d (camera long side %d)", self.bench_ms, self.level, self.target_long)
 
     def _init_engine(self):
         try:
-            self._choose_resolution()
+            self._choose_level()
             work = os.path.join(self.user_data_dir, "bridge")
             backend = ae.create_backend(IS_ANDROID, asset("models"), work)
             engine = ae.InvisibilityEngine(backend)
@@ -817,12 +922,13 @@ class InvisibilityApp(App):
             parts.append("engine: %s | hands: %s | seg: %s" % (
                 backend.name, "ok" if backend.has_hands else "off", "ok" if backend.has_seg else "off"))
             if backend.reason:
-                parts.append("note: " + backend.reason[:110])
+                parts.append("note: " + backend.reason[:160])
         size = getattr(self.camera, "size", (0, 0))
         if size and size[0]:
-            parts.append("camera: %dx%d | sensor %s | %s" % (size[0], size[1], self.camera.sensor, self.camera.facing))
+            parts.append("camera: %dx%d | sensor %s | %s | level %d" % (
+                size[0], size[1], self.camera.sensor, self.camera.facing, self.level))
         if self.bench_ms is not None:
-            parts.append("benchmark 1080p: %.0f ms/frame" % self.bench_ms)
+            parts.append("benchmark 960x540: %.0f ms/frame" % self.bench_ms)
         self.diag_text = "\n".join(parts)
 
     def _close_camera(self):
@@ -831,12 +937,16 @@ class InvisibilityApp(App):
         except Exception:
             log.exception("camera close failed")
 
+    def _get_preview(self):
+        if self._preview is None:
+            self._preview = self.root.get_screen("camera").ids.preview
+        return self._preview
+
     def flip_camera(self):
         if self.recording or self.busy or self._switching or self.pipeline is None:
             return
         self._switching = True
-        preview = self.root.get_screen("camera").ids.preview
-        Animation(dim=0.88, d=0.16).start(preview)
+        Animation(dim=0.88, d=0.16).start(self._get_preview())
         Clock.schedule_once(self._do_flip, 0.2)
 
     def _do_flip(self, dt):
@@ -846,12 +956,11 @@ class InvisibilityApp(App):
             self.engine.reset_all()
             self._calib_start = time.monotonic()
             self._open_camera()
+            self.pipeline.fps.reset()
         except Exception:
             log.exception("camera flip failed")
-        preview = self.root.get_screen("camera").ids.preview
-        Animation(dim=0.0, d=0.3).start(preview)
+        Animation(dim=0.0, d=0.3).start(self._get_preview())
         self._switching = False
-        Clock.schedule_once(lambda dt: self._maybe_orient_card(), 1.2)
 
     def reset_background(self):
         if self.engine is not None:
@@ -860,26 +969,28 @@ class InvisibilityApp(App):
             self.toast("bg_reset")
 
     def _governor(self, dt):
-        """Adaptive quality: fall back from 1080p to 720p when the pipeline cannot keep up."""
+        """Adaptive quality: when the pipeline cannot keep up, step down the resolution ladder."""
         p = self.pipeline
-        if p is None or self.tier == 1 or self.recording or self.busy or self._switching:
+        if p is None or self.level >= len(LEVELS) - 1 or self.recording or self.busy or self._switching:
             return
-        if time.monotonic() - self._cam_open_t < 6.0 or self.root.current != "camera":
+        if time.monotonic() - self._cam_open_t < 5.0 or self.root.current != "camera":
             return
         fps = p.fps.value
-        self._low_fps = self._low_fps + 1 if 0 < fps < 21 else 0
-        if self._low_fps >= 5:
+        self._low_fps = self._low_fps + 1 if 0 < fps < 22 else 0
+        if self._low_fps >= 3:
             self._low_fps = 0
-            self.tier = 1
-            self.target_long = 1280
+            self.level += 1
+            self.target_long = LEVELS[self.level]
+            log.info("fps %.1f too low -> level %d (%d)", fps, self.level, self.target_long)
             self._close_camera()
             self._open_camera()
+            p.fps.reset()
             self._calib_start = time.monotonic()
             self.toast("quality_down")
 
     # -- UI tick -----------------------------------------------------------------
     def _upload(self, w, h, buf):
-        preview = self.root.get_screen("camera").ids.preview
+        preview = self._get_preview()
         tex = self._tex
         if tex is None or tuple(tex.size) != (w, h):
             tex = Texture.create(size=(w, h), colorfmt="rgb")
@@ -888,7 +999,7 @@ class InvisibilityApp(App):
             self._tex = tex
             preview.texture = tex
             preview.tex_ratio = w / float(h)
-        tex.blit_buffer(buf, colorfmt="rgb", bufferfmt="ubyte")
+        tex.blit_buffer(buf, colorfmt="rgb", bufferfmt="ubyte", mipmap_generation=False)
         preview.canvas.ask_update()
 
     def _ui_tick(self, dt):
@@ -908,75 +1019,102 @@ class InvisibilityApp(App):
             self._timer_stamp = now
             sec = int(now - self._rec_t0)
             self.timer_text = to_fa_digits("%02d:%02d" % divmod(sec, 60))
+            self.rec_caption = self.timer_text
 
     def _show_camera_screen(self):
         ring = self.root.get_screen("loading").ids.ring
         self.root.current = "camera"
         Clock.schedule_once(lambda dt: ring.stop(), 0.6)
-        if self._classic:
-            self.toast("backend_classic", 4.0)
-        Clock.schedule_once(lambda dt: self._maybe_orient_card(), 1.6)
+        if not self.orient.data.get("_onboarded"):          # the guide explains everything first
+            Clock.schedule_once(lambda dt: self._open_onboarding(), 0.8)
+        elif self.classic_mode:
+            self._toast_classic()
+
+    def _toast_classic(self):
+        reason = ""
+        if self.engine is not None:
+            reason = (self.engine.backend.reason or "")[:80]
+        self.toast("backend_classic", 7.0, extra=reason)
+
+    # -- first-run guide -----------------------------------------------------------
+    def _open_onboarding(self):
+        Animation.cancel_all(self, "onboard_open")
+        Animation(onboard_open=1.0, d=0.3).start(self)
+
+    def close_onboarding(self):
+        self.orient.data["_onboarded"] = True
+        self.orient.save()
+        Animation.cancel_all(self, "onboard_open")
+        Animation(onboard_open=0.0, d=0.25).start(self)
+        if self.classic_mode:
+            Clock.schedule_once(lambda dt: self._toast_classic(), 0.5)
+
+    def show_help(self):
+        if self.sheet_open > 0.5:
+            self.toggle_sheet()
+        self._open_onboarding()
 
     # -- first-run orientation confirmation --------------------------------------
-    def _maybe_orient_card(self):
-        if self.orient.get(self.facing).get("ok"):
-            return
-        self._orient_k = 0
-        Animation.cancel_all(self, "orient_card_open")
-        Animation(orient_card_open=1.0, d=0.3).start(self)
-        Clock.schedule_once(self._orient_card_timeout, 40.0)
-
-    def _orient_card_timeout(self, dt):
-        if self.orient_card_open > 0.5:
-            self.orient_ok()
-
-    def orient_ok(self):
-        o = self.orient.get(self.facing)
-        o["ok"] = True
-        self.orient.data[self.facing] = o
-        self.orient.save()
-        Animation.cancel_all(self, "orient_card_open")
-        Animation(orient_card_open=0.0, d=0.25).start(self)
-
-    def orient_next(self):
-        """'No' pressed: step through the 8 possible orientations until the picture is upright."""
-        self._orient_k = (self._orient_k + 1) % 8
-        o = self.orient.get(self.facing)
-        o["rot"] = (int(self.camera.sensor) + 90 * (self._orient_k % 4)) % 360
-        o["mirror"] = (self.facing == "front") != (self._orient_k >= 4)
-        o["vflip"] = False
-        self.orient.data[self.facing] = o
-        self.orient.save()
-
     def _apply_info(self, info, now):
-        if now - self._last_hud > 0.4:
-            self._last_hud = now
-            self.fps_text = to_fa_digits("%d FPS · %dp" % (round(info.get("fps", 0)), min(info["w"], info["h"])))
         inv = bool(info.get("invisible"))
         manual = not info.get("has_hands", True)
-        self.classic_mode = manual                      # the manual toggle follows the live engine state
         key = (inv, manual)
         if key != self._last_inv:
             self._last_inv = key
+            self._state_since = now
             self._set_state(inv, manual)
-        # hint chip
-        cov = float(info.get("coverage", 0.0))
         if info.get("reset"):
             self._calib_start = now
+            self.toast("cam_moved")
+        if now - self._last_hud < 0.2:                      # text work at ~5 Hz only
+            return
+        self._last_hud = now
+        self.classic_mode = manual                          # the manual toggle follows the live engine state
+        self.fps_text = to_fa_digits("%d FPS · %dp" % (round(info.get("fps", 0)), min(info["w"], info["h"])))
+        self._update_coach(info, now, inv, manual)
+
+    def _set_coach(self, text, icon):
+        if text != self.coach_text:
+            self.coach_text = text
+        if icon != self.coach_icon:
+            self.coach_icon = icon
+
+    def _update_coach(self, info, now, inv, manual):
+        """One short sentence that always tells the user what to do next."""
+        cov = float(info.get("coverage", 0.0))
         calibrating = (not info.get("bg_ready", False)) or bool(info.get("calibrating")) \
             or (cov < 0.85 and now - self._calib_start < 12.0)
-        if calibrating:
-            pct = int(round(cov * 100))
-            self.hint_text = fa_wrap(STR["hint_calibrate"].replace("~", "\u200c") + " (%s٪)" % to_fa_digits(pct), 34)
+        text, icon = "", ""
+        phase = info.get("calib_phase", "none")
+        if phase == "wait":                                 # classic mode: step-aside countdown
+            n = int(math.ceil(float(info.get("calib_countdown", 0.0))))
+            text = fa_wrap(STR["coach_wait"].replace("~", "\u200c") % to_fa_digits(max(1, n)), 28)
+            icon = asset("icons", "reset.png")
+        elif phase == "learn":
+            text, icon = T("coach_learn", 28), asset("icons", "reset.png")
+        elif calibrating:
+            pct = to_fa_digits(int(round(cov * 100)))
+            text = fa_wrap(STR["coach_calibrate"].replace("~", "\u200c") + " (%s٪)" % pct, 28)
+            icon = asset("icons", "reset.png")
             self._ready_since = None
         elif manual:
-            self.hint_text = T("hint_manual")
+            text, icon = T("coach_manual", 28), asset("icons", "hand.png")
+        elif inv:
+            if now - self._state_since < 9.0:
+                text, icon = T("coach_invisible", 28), asset("icons", "hand.png")
         else:
             if self._ready_since is None:
                 self._ready_since = now
-            self.hint_text = fa_wrap(STR["hint_ready"].replace("~", "\u200c"), 34) if now - self._ready_since < 7 else ""
-        if info.get("reset") == "camera_moved":
-            self.toast("cam_moved")
+            label = info.get("hand_label", "none")
+            if label == "open":
+                text, icon = T("coach_open_seen", 28), asset("icons", "fist.png")
+            elif label == "fist":
+                text, icon = T("coach_fist_seen", 28), asset("icons", "fist.png")
+            elif label == "other":
+                text, icon = T("coach_other", 28), asset("icons", "hand.png")
+            elif now - self._ready_since < 14.0:
+                text, icon = T("coach_ready", 28), asset("icons", "fist.png")
+        self._set_coach(text, icon)
 
     def _set_state(self, invisible, manual):
         text = T("state_invisible") if invisible else T("state_visible")
@@ -996,8 +1134,8 @@ class InvisibilityApp(App):
             self.engine.set_manual(not self.engine.manual_invisible)
 
     # -- toast / sheet -----------------------------------------------------------
-    def toast(self, key, seconds=2.6):
-        self.toast_text = fa_wrap(STR[key].replace("~", "\u200c"), 34)
+    def toast(self, key, seconds=2.6, extra=""):
+        self.toast_text = fa_wrap(STR[key].replace("~", "\u200c"), 34) + (("\n" + extra) if extra else "")
         if self._toast_ev is not None:
             self._toast_ev.cancel()
         Animation.cancel_all(self, "toast_opacity")
@@ -1058,6 +1196,7 @@ class InvisibilityApp(App):
         self._rec_t0 = time.monotonic()
         self.timer_text = to_fa_digits("00:00")
         self.recording = True
+        self.rec_caption = to_fa_digits("00:00")
         self.root.get_screen("camera").ids.rec_btn.set_recording(True)
         if not self.perm_audio:
             self.toast("rec_no_audio", 3.5)
@@ -1070,6 +1209,7 @@ class InvisibilityApp(App):
         self.pipeline.recorder = None
         self.busy = True
         self.recording = False
+        self.rec_caption = T("cap_rec")
         try:
             self.root.get_screen("camera").ids.rec_btn.set_recording(False)
         except Exception:
@@ -1115,6 +1255,9 @@ class InvisibilityApp(App):
 
     def _on_key(self, window, key, *args):
         if key == 27:                                        # Android back button / Esc
+            if self.onboard_open > 0.5:
+                self.close_onboarding()
+                return True
             if self.sheet_open > 0.5:
                 self.toggle_sheet()
                 return True
@@ -1122,7 +1265,6 @@ class InvisibilityApp(App):
                 self._stop_record()
                 return True
         return False
-
 
 def _install_crash_log():
     def hook(exc_type, exc, tb):

@@ -112,6 +112,8 @@ def install_stub():
     mod("kivy.properties", AliasProperty=lambda g, s=None, bind=(): property(g), BooleanProperty=prop,
         ListProperty=lambda d=None: list(d or []), NumericProperty=prop, ObjectProperty=prop, StringProperty=prop)
     mod("kivy.uix")
+    mod("kivy.uix.anchorlayout", AnchorLayout=Dummy)
+    mod("kivy.uix.boxlayout", BoxLayout=Dummy)
     mod("kivy.uix.behaviors", ButtonBehavior=Behavior)
     mod("kivy.uix.floatlayout", FloatLayout=Dummy)
     mod("kivy.uix.label", Label=Dummy)
@@ -148,13 +150,25 @@ def test_orientation():
     img[0, 0] = (255, 0, 0)                                  # top-left red
     out = store.apply(img, "back")                            # rotate 90 cw: (4,6) -> (6,4), top-left -> top-right
     assert out.shape == (6, 4, 3) and tuple(out[0, 3]) == (255, 0, 0) and out.flags["C_CONTIGUOUS"]
+    # every one of the 16 settings must match the plain 3-step version, using ONE OpenCV pass
+    rnd = np.random.default_rng(3).integers(0, 255, (24, 40, 3), dtype=np.uint8)
+    fast = 0
+    for rot in (0, 90, 180, 270):
+        for mirror in (False, True):
+            for vflip in (False, True):
+                store.data["x"] = {"rot": rot, "mirror": mirror, "vflip": vflip}
+                got = store.apply(rnd, "x")
+                want = M.OrientationStore._slow(rnd, rot, mirror, vflip)
+                assert got.shape == want.shape and np.array_equal(got, want), (rot, mirror, vflip)
+                assert got.flags["C_CONTIGUOUS"]
+                fast += M.OrientationStore._plan(rot, mirror, vflip) != "slow"
+    assert fast == 16, "some settings fell back to the slow multi-pass path"
     store.rotate("back"); store.rotate("back"); store.rotate("back")
     assert store.get("back")["rot"] == 0 and store.apply(img, "back").shape == (4, 6, 3)
     store.toggle("back", "mirror")
     assert tuple(store.apply(img, "back")[0, 5]) == (255, 0, 0)
-    reloaded = M.OrientationStore(store.path)
-    assert reloaded.get("back")["mirror"] is True
-    print("  orientation transforms + persistence ok")
+    assert M.OrientationStore(store.path).get("back")["mirror"] is True
+    print("  orientation: 16/16 settings use a single pass, results identical + persistence ok")
 
 
 def test_pipeline():
@@ -182,7 +196,7 @@ def test_pipeline():
         rgb_portrait = bg.copy()
         T.draw_person(rgb_portrait, 360, 640, 1280 / 1920.0)
         backend.feed(np.zeros((1280, 720), np.uint8), (270, 480))
-        # simulate Kivy: landscape RGBA, rows bottom-up, sensor rotated 90 ccw relative to the portrait scene
+        # simulate Kivy: landscape RGBA, rows top-down in this simulation
         landscape = cv2.rotate(rgb_portrait, cv2.ROTATE_90_COUNTERCLOCKWISE)
         rgba = cv2.cvtColor(landscape, cv2.COLOR_RGB2RGBA)
         p.inbox.put(M.FrameMsg(rgba.tobytes(), rgba.shape[1], rgba.shape[0], "rgba", "back", time.monotonic()))
@@ -196,77 +210,82 @@ def test_pipeline():
     w, h, buf, info = got
     assert (w, h) == (720, 1280) and len(buf) == w * h * 3
     assert info["fps"] > 5 and info["w"] == 720 and info["h"] == 1280
-    # output rows are bottom-up for the GL texture: the first row of buf is the LAST image row
     disp = np.frombuffer(buf, np.uint8).reshape(h, w, 3)[::-1]
     assert np.abs(disp[5].astype(int) - bg[5].astype(int)).mean() < 3, "orientation of the output is wrong"
     assert Rec.n > 10
     print("  pipeline: %dx%d, %.0f fps, recorder got %d frames" % (w, h, info["fps"], Rec.n))
 
 
-def test_hud_logic():
-    app = M.InvisibilityApp.__new__(M.InvisibilityApp)
-    defaults = dict(fps_text="", hint_text="", state_text="", state_icon="", state_color=[0] * 4, state_fg=[1] * 4,
-                    toast_text="", toast_opacity=0.0, _last_hud=0.0, _last_inv=None, _ready_since=None,
-                    _toast_ev=None, sheet_open=0.0, recording=False, timer_text="", _calib_start=0.0,
-                    manual_text="")
-    for k, v in defaults.items():
-        setattr(app, k, v)
-    info = {"fps": 29.6, "w": 720, "h": 1280, "invisible": False, "has_hands": True, "bg_ready": False,
-            "calibrating": True, "coverage": 0.42, "reset": None}
-    app._apply_info(info, 10.0)
-    assert app.fps_text == "۳۰ FPS · ۷۲۰p", app.fps_text
-    assert app.hint_text and "۴۲" in app.hint_text
-    info.update(bg_ready=True, calibrating=False, coverage=1.0, invisible=True)
-    app._apply_info(info, 11.0)
-    assert app.state_icon.endswith("fist.png") and app.hint_text
-    app._apply_info(info, 30.0)
-    assert app.hint_text == "", "hint should fade after a few seconds"
-    info.update(has_hands=False, invisible=False)
-    app._apply_info(info, 31.0)
-    assert app.state_icon.endswith("hand.png") and "دستی" not in app.state_text and app.hint_text
-    app.toast("cam_moved")
-    assert app.toast_text
-    for key in M.STR:
-        app.toast(key)
-    print("  HUD, state chip and %d toasts ok" % len(M.STR))
-
-
-def test_orientation_card_logic():
-    app = M.InvisibilityApp.__new__(M.InvisibilityApp)
-    app.orient = M.OrientationStore(os.path.join(tempfile.mkdtemp(), "s.json"))
-    app.orient.ensure("back", 90)
-    app.camera = types.SimpleNamespace(sensor=90)
-    app.facing = "back"
-    app._orient_k = 0
-    app.orient_card_open = 0.0
-    seen = []
-    for _ in range(8):
-        app.orient_next()
-        o = app.orient.get("back")
-        seen.append((o["rot"], o["mirror"], o["vflip"]))
-    assert len(set(seen)) == 8 and seen[-1] == (90, False, False), seen      # all 8 orientations, then back to the start
-    app.orient_ok()
-    assert M.OrientationStore(app.orient.path).get("back")["ok"] is True
-    app2 = M.InvisibilityApp.__new__(M.InvisibilityApp)
-    app2._choose_resolution()
-    assert (app2.tier, app2.target_long) == (1, 1280)                          # desktop: safe resolution
-    print("  orientation confirmation cycle + resolution choice ok")
-
-
 def _bare_app():
     app = M.InvisibilityApp.__new__(M.InvisibilityApp)
-    defaults = dict(fps_text="", hint_text="", state_text="", state_icon="", state_color=[0] * 4, state_fg=[1] * 4,
-                    toast_text="", toast_opacity=0.0, _last_hud=0.0, _last_inv=None, _ready_since=None,
-                    _toast_ev=None, sheet_open=0.0, recording=False, timer_text="", _calib_start=0.0,
-                    manual_text="", busy=False, status_text="", error_mode=False, classic_mode=False,
-                    diag_text="", orient_card_open=0.0, _switching=False, perm_audio=True, _rec_t0=0.0,
-                    tier=0, target_long=1920, _low_fps=0, _cam_open_t=0.0, bench_ms=None, engine=None,
-                    pipeline=None, _orient_k=0, _classic=False, _tick_ev=None, _gov_ev=None, _first_frame=False,
-                    facing="back", user_data_dir=tempfile.mkdtemp())
+    defaults = dict(fps_text="", coach_text="", coach_icon="", state_text="", state_icon="", state_color=[0] * 4,
+                    state_fg=[1] * 4, toast_text="", toast_opacity=0.0, _last_hud=-1.0, _last_inv=None,
+                    _ready_since=None, _state_since=0.0, _toast_ev=None, sheet_open=0.0, onboard_open=0.0,
+                    recording=False, timer_text="", _calib_start=-100.0, manual_text="", rec_caption="", busy=False,
+                    status_text="", error_mode=False, classic_mode=False, diag_text="", _switching=False,
+                    perm_audio=True, _rec_t0=0.0, level=1, target_long=960, _low_fps=0, _cam_open_t=0.0,
+                    bench_ms=None, engine=None, pipeline=None, _classic=False, _tick_ev=None, _gov_ev=None,
+                    _first_frame=False, _preview=None, facing="back", user_data_dir=tempfile.mkdtemp())
     for k, v in defaults.items():
         setattr(app, k, v)
     app.orient = M.OrientationStore(os.path.join(app.user_data_dir, "s.json"))
     return app
+
+
+def _info(**kw):
+    base = {"fps": 29.6, "w": 540, "h": 960, "invisible": False, "has_hands": True, "bg_ready": True,
+            "calibrating": False, "coverage": 1.0, "reset": None, "hand_label": "none",
+            "calib_phase": "none", "calib_countdown": 0.0}
+    base.update(kw)
+    return base
+
+
+def test_hud_and_coach():
+    app = _bare_app()
+    app._apply_info(_info(has_hands=False, bg_ready=False, calibrating=True, calib_phase="wait", calib_countdown=3.2), 9.0)
+    assert "۴" in app.coach_text and app.coach_icon.endswith("reset.png"), app.coach_text     # 3.2 s -> "4"
+    app._apply_info(_info(has_hands=False, calibrating=True, calib_phase="learn"), 9.3)
+    assert app.coach_text == M.T("coach_learn", 28)
+    app._apply_info(_info(bg_ready=False, calibrating=True, coverage=0.42), 10.0)
+    assert app.fps_text == "۳۰ FPS · ۵۴۰p", app.fps_text
+    assert "۴۲" in app.coach_text and app.coach_icon.endswith("reset.png")     # step aside + progress
+    app._apply_info(_info(), 11.0)
+    assert app.coach_text and app.coach_icon.endswith("fist.png")              # "make a fist"
+    app._apply_info(_info(hand_label="open"), 11.5)
+    assert app.coach_text == M.T("coach_open_seen", 28)
+    app._apply_info(_info(hand_label="other"), 12.0)
+    assert app.coach_text == M.T("coach_other", 28)
+    app._apply_info(_info(hand_label="none"), 40.0)
+    assert app.coach_text == "", "the 'make a fist' hint must fade after a while"
+    app._apply_info(_info(invisible=True, hand_label="fist"), 41.0)
+    assert app.state_icon.endswith("fist.png") and app.coach_text == M.T("coach_invisible", 28)
+    app._apply_info(_info(invisible=True, hand_label="none"), 60.0)
+    assert app.coach_text == ""
+    app._apply_info(_info(has_hands=False), 61.0)
+    assert app.classic_mode and app.coach_text == M.T("coach_manual", 28)
+    app._apply_info(_info(has_hands=False, invisible=True), 62.0)
+    assert app.manual_text == M.T("manual_show")
+    app._apply_info(_info(), 63.0)
+    assert not app.classic_mode
+    # throttling: text work happens at most every 0.2 s
+    app._apply_info(_info(coverage=0.1, bg_ready=False), 63.05)
+    assert app.coach_text != M.T("coach_calibrate", 28)
+    app.toast("cam_moved")
+    for key in M.STR:
+        app.toast(key)
+    print("  HUD, coach hints and %d toasts ok" % len(M.STR))
+
+
+def test_onboarding_and_levels():
+    app = _bare_app()
+    app._open_onboarding()
+    app.close_onboarding()
+    assert M.OrientationStore(app.orient.path).data.get("_onboarded") is True
+    assert "\n" in app.tw("onb_1", 28) and app.tw("onb_1", 28).count("\n") >= 2
+    app._choose_level()
+    assert (app.level, app.target_long) == (1, 960)                              # desktop default
+    assert M.LEVELS == (1280, 960, 640)
+    print("  onboarding flag + resolution ladder ok")
 
 
 def test_record_flow():
@@ -277,7 +296,7 @@ def test_record_flow():
     app = _bare_app()
     app.root = types.SimpleNamespace(
         current="camera", get_screen=lambda n: types.SimpleNamespace(ids=types.SimpleNamespace(rec_btn=btn)))
-    app.pipeline = types.SimpleNamespace(recorder=None, frame_size=(720, 1280))
+    app.pipeline = types.SimpleNamespace(recorder=None, frame_size=(540, 960))
     M.Clock.schedule_once = staticmethod(lambda fn, t=0: (fn(0), None)[1])      # run callbacks immediately
     app._start_record()
     for _ in range(60):
@@ -285,8 +304,9 @@ def test_record_flow():
             break
         time.sleep(0.05)
     assert app.recording and app.pipeline.recorder is not None and btn.on is True
+    assert app.rec_caption == M.to_fa_digits("00:00")
     rec = app.pipeline.recorder
-    frame = np.full((1280, 720, 3), 90, np.uint8)
+    frame = np.full((960, 540, 3), 90, np.uint8)
     t0 = time.monotonic()
     while time.monotonic() - t0 < 1.4:
         app.pipeline.recorder.push(frame)
@@ -296,15 +316,44 @@ def test_record_flow():
         if not app.busy:
             break
         time.sleep(0.05)
-    assert not app.busy and not app.recording and btn.on is False
+    assert not app.busy and not app.recording and btn.on is False and app.rec_caption == M.T("cap_rec")
     assert rec.path and os.path.getsize(rec.path) > 1000, "no video was written"
     assert app.toast_text == M.fa_wrap(M.STR["rec_saved"].replace("~", "\u200c"), 34)
     print("  record start/stop flow ok -> %d frames, %d KB" % (rec.frames, os.path.getsize(rec.path) // 1024))
 
 
+def test_recorder_skips_duplicates():
+    import recorder as R
+
+    class Counting(R._CadenceRecorder):
+        writes = 0
+
+        def _open(self, with_audio):
+            self.path = "x"
+
+        def _write(self, rgb):
+            Counting.writes += 1
+
+        def _close(self, ok):
+            return True
+    rec = Counting()
+    rec.skip_duplicates = True
+    rec.start(64, 64, 30, False)
+    frame = np.zeros((64, 64, 3), np.uint8)
+    rec.push(frame)
+    time.sleep(0.6)                                      # ~18 ticks, but only one new frame
+    assert Counting.writes == 1, Counting.writes
+    rec.push(np.zeros((64, 64, 3), np.uint8))
+    time.sleep(0.2)
+    assert Counting.writes == 2, Counting.writes
+    rec.stop()
+    assert R.AndroidSurfaceRecorder("/tmp").skip_duplicates is True and R.DesktopRecorder().skip_duplicates is False
+    print("  recorder draws only NEW frames on Android (duplicates skipped)")
+
+
 def test_governor_and_teardown():
     class Cam:
-        sensor, size, facing = 90, (1280, 720), "back"
+        sensor, size, facing = 90, (960, 540), "back"
         opened = closed = 0
         slot = None
 
@@ -317,17 +366,20 @@ def test_governor_and_teardown():
     app = _bare_app()
     app.camera = Cam()
     app.root = types.SimpleNamespace(current="camera")
-    fps = types.SimpleNamespace(value=12.0)
+    fps = types.SimpleNamespace(value=12.0, reset=lambda: None)
     app.pipeline = types.SimpleNamespace(fps=fps, inbox=object(), stop=lambda: None, recorder=None)
     app.engine = types.SimpleNamespace(backend=ae.NullBackend("x"), stop=lambda: None)
     app._cam_open_t = time.monotonic() - 60
+    for _ in range(3):
+        app._governor(0)
+    assert app.level == 2 and app.target_long == 640 and Cam.opened == 1, (app.level, Cam.opened)
     for _ in range(6):
         app._governor(0)
-    assert app.tier == 1 and app.target_long == 1280 and Cam.opened == 1, (app.tier, Cam.opened)
-    assert "classic" in app.diag_text and "camera: 1280x720" in app.diag_text, app.diag_text
+    assert app.level == 2 and Cam.opened == 1                                  # the ladder ends at the lowest step
+    assert "classic" in app.diag_text and "camera: 960x540" in app.diag_text, app.diag_text
     app._teardown()
     assert app.pipeline is None and app.engine is None and Cam.closed >= 2
-    print("  governor (1080p -> 720p), diagnostics and teardown ok")
+    print("  governor ladder (960 -> 640), diagnostics and teardown ok")
 
 
 # ----------------------------------------------------------------------- static KV checks
@@ -343,14 +395,12 @@ def test_kv_static():
         assert indent % 4 == 0, "line %d: indent not a multiple of 4" % n
         assert indent <= prev_indent + 4, "line %d: indent jumps by more than one level" % n
         prev_indent = indent
-    # app.<name> references must exist on the app class
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
     body = src[src.index("class InvisibilityApp(App):"):src.index("def _install_crash_log")]
     members = set(re.findall(r"^    (\w+)\s*=", body, re.M)) | set(re.findall(r"^    def (\w+)\(", body, re.M))
     refs = set(re.findall(r"\bapp\.(\w+)", kv))
     missing = sorted(r for r in refs if r not in members)
     assert not missing, "kv uses app members that do not exist: %s" % missing
-    # properties of custom widgets used in rules
     widget_props = {
         "RoundedCard": {"bg_color", "border_color", "radius", "shadow"},
         "IconButton": {"source", "bg_color", "ring_color", "icon_px", "scale"},
@@ -362,23 +412,42 @@ def test_kv_static():
         cbody = cbody[:cbody.index("\nclass ", 10)] if "\nclass " in cbody[10:] else cbody
         for p in props:
             assert re.search(r"^\s+%s\s*=" % p, cbody, re.M), "%s lacks property %s" % (cls, p)
-    for cls in ("RoundedCard", "IconButton", "ChipButton", "AccentButton", "StateChip", "RecordButton", "LoadingRing",
-                "PreviewView", "LoadingScreen", "CameraScreen"):
-        assert re.search(r"^class %s\(" % cls, src, re.M), "class %s missing in main.py" % cls
-        assert re.search(r"^\s*(<%s>:|%s:)" % (cls, cls), kv, re.M) or cls in ("ChipButton",), cls
-    for key in re.findall(r"app\.t\('(\w+)'\)", kv):
+    py_classes = set(re.findall(r"^class (\w+)\(", src, re.M))
+    dynamic = set(re.findall(r"^<(\w+)@\w+>:", kv, re.M))
+    builtin = {"BoxLayout", "FloatLayout", "AnchorLayout", "Label", "Image", "Widget", "ScreenManager", "Color",
+               "Rectangle", "RoundedRectangle", "Ellipse", "Line", "Scale", "PushMatrix", "PopMatrix"}
+    used = set(re.findall(r"^\s*([A-Z]\w+):\s*$", kv, re.M)) | set(re.findall(r"^<(\w+)(?:@\w+)?>:", kv, re.M))
+    unknown = sorted(u for u in used if u not in py_classes | dynamic | builtin)
+    assert not unknown, "kv uses unknown widget classes: %s" % unknown
+    for cls in ("RoundedCard", "Panel", "Overlay", "IconButton", "ChipButton", "AccentButton", "StateChip",
+                "RecordButton", "LoadingRing", "PreviewView", "LoadingScreen", "CameraScreen"):
+        assert cls in py_classes, "class %s missing in main.py" % cls
+    ids = set(re.findall(r"^\s+id:\s*(\w+)", kv, re.M))
+    for ref in set(re.findall(r"\b(\w+)\.(?:top|y|x|height|width|right|texture_size)\b", kv)):
+        assert ref in ids | {"self", "root", "app", "dp", "sp"}, "kv refers to undefined id '%s'" % ref
+    for key in re.findall(r"app\.t\('(\w+)'\)", kv) + re.findall(r"app\.tw\('(\w+)',", kv):
         assert key in M.STR, "unknown string key in kv: " + key
     for rel in re.findall(r"app\.asset\(([^)]*)\)", kv):
         parts = [x.strip().strip("'\"") for x in rel.split(",")]
         assert os.path.isfile(os.path.join(ROOT, "assets", *parts)), "missing asset " + rel
-    print("  kv: indentation, %d app.* references, widget properties, string keys and assets ok" % len(refs))
+    bad = []
+    for n, line in enumerate(lines, 1):                  # every line is a rule, an instruction or "key: value"
+        s = line.strip()
+        if not s or s.startswith("#") or s in ("PushMatrix", "PopMatrix"):
+            continue
+        if re.match(r"^(<[\w@]+>:|[\w.]+:)\s*$", s) or re.match(r"^[\w.]+:\s+\S", s):
+            continue
+        bad.append((n, s))
+    assert not bad, "suspicious kv lines: %s" % bad
+    print("  kv: indentation, %d app.* references, widget classes, ids, string keys, assets and line shapes ok" % len(refs))
 
 
 if __name__ == "__main__":
     for name, fn in (("persian strings", test_strings), ("orientation", test_orientation),
-                     ("pipeline thread", test_pipeline), ("hud logic", test_hud_logic),
-                     ("orientation card", test_orientation_card_logic),
-                     ("record flow", test_record_flow), ("governor + teardown", test_governor_and_teardown),
+                     ("pipeline thread", test_pipeline), ("hud + coach", test_hud_and_coach),
+                     ("onboarding + levels", test_onboarding_and_levels),
+                     ("record flow", test_record_flow), ("recorder duplicates", test_recorder_skips_duplicates),
+                     ("governor + teardown", test_governor_and_teardown),
                      ("kv static checks", test_kv_static)):
         print(name)
         fn()

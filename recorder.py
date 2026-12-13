@@ -59,6 +59,7 @@ class _CadenceRecorder:
         self.path = ""
         self.active = False
         self.error = None
+        self.skip_duplicates = False      # True: a frame that was already written is not drawn again
 
     # to be provided by subclasses
     def _open(self, with_audio):
@@ -117,6 +118,7 @@ class _CadenceRecorder:
     def _loop(self):
         period = 1.0 / self.fps
         nxt = time.monotonic()
+        last = None
         while not self._halt.is_set():
             now = time.monotonic()
             if now < nxt:
@@ -127,8 +129,9 @@ class _CadenceRecorder:
                 nxt = now + period
             with self._lock:
                 frame = self._frame
-            if frame is None:
-                continue
+            if frame is None or (self.skip_duplicates and frame is last):
+                continue                                # nothing new: spare the encoder and the CPU
+            last = frame
             try:
                 if frame.shape[1] != self.width or frame.shape[0] != self.height:
                     frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
@@ -152,6 +155,7 @@ class AndroidSurfaceRecorder(_CadenceRecorder):
         self._legacy_path = None
         self._resolver = None
         self._hw = False
+        self.skip_duplicates = True       # the MediaRecorder surface simply holds the last frame (VFR)
         self._J = {}
 
     def _bitrate(self):

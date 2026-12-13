@@ -82,7 +82,7 @@ jobs:
         run: echo "key=buildozer-$(sha256sum buildozer.spec | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Download font + MediaPipe models
-        run: python scripts/fetch_assets.py --verify-font
+        run: python scripts/fetch_assets.py --verify-font --strict
 
       - name: Prepare signing key
         env:

@@ -65,7 +65,8 @@ class EngineConfig:
     bg_known_step = 0.34        # confidence gained per observation (>0.5 == known)
     move_thresh = 10.0          # median |frame - background| (0..255) that means "camera moved"
     move_steps = 6              # consecutive checks above the threshold -> reset
-    calib_seconds = 3.0         # classic (no-ML) mode: initial background capture
+    calib_delay = 4.0           # classic (no-ML) mode: seconds to step out of the frame ...
+    calib_learn = 2.5           # ... then seconds in which the empty background is captured
     aug_thresh = 24             # |frame - background| that counts as person (hybrid matte)
     move_gate = 14              # frame-to-frame change that blocks background learning
     shimmer = True              # accent rim light while fading
@@ -458,43 +459,64 @@ class AndroidTasksBackend(VisionBackend):
         bitmap.copyPixelsFromBuffer(shared.jbuf)
 
     # -- lifecycle ---------------------------------------------------------- #
+    @staticmethod
+    def _why(exc):
+        text = "%s: %s" % (type(exc).__name__, str(exc).strip().replace("\n", " "))
+        return text[:140]
+
     def open(self):
         from jnius import autoclass
         A = autoclass
         J = self._J
-        J["ctx"] = A("org.kivy.android.PythonActivity").mActivity
-        J["BaseOptions"] = A("com.google.mediapipe.tasks.core.BaseOptions")
-        J["RunningMode"] = A("com.google.mediapipe.tasks.vision.core.RunningMode")
-        J["Bitmap"] = A("android.graphics.Bitmap")
-        J["Config"] = A("android.graphics.Bitmap$Config")
-        J["BitmapImageBuilder"] = A("com.google.mediapipe.framework.image.BitmapImageBuilder")
-        J["Extractor"] = A("com.google.mediapipe.framework.image.ByteBufferExtractor")
+        errors = []
         os.makedirs(self.work_dir, exist_ok=True)
         side = EngineConfig.ml_long_side
         nbytes = side * side * 4
-        errors = []
+        hand_path = os.path.join(self.models_dir, "hand_landmarker.task")
+        seg_path = os.path.join(self.models_dir, "selfie_segmenter.tflite")
+        for label, path in (("hand model", hand_path), ("seg model", seg_path)):
+            try:
+                log.info("%s file: %s (%d bytes)", label, path, os.path.getsize(path))
+            except OSError:
+                errors.append("%s file missing" % label)
+        try:
+            J["ctx"] = A("org.kivy.android.PythonActivity").mActivity
+            J["BaseOptions"] = A("com.google.mediapipe.tasks.core.BaseOptions")
+            J["RunningMode"] = A("com.google.mediapipe.tasks.vision.core.RunningMode")
+            J["Bitmap"] = A("android.graphics.Bitmap")
+            J["Config"] = A("android.graphics.Bitmap$Config")
+            J["BitmapImageBuilder"] = A("com.google.mediapipe.framework.image.BitmapImageBuilder")
+            J["Extractor"] = A("com.google.mediapipe.framework.image.ByteBufferExtractor")
+        except Exception as exc:
+            log.exception("MediaPipe classes are not available")
+            self.reason = "MediaPipe classes missing: " + self._why(exc)
+            return
+
+        def base_options(path):
+            """Model as direct buffer first; an absolute path as the second attempt."""
+            try:
+                return J["BaseOptions"].builder().setModelAssetBuffer(self._map_model(path)).build()
+            except Exception as exc:
+                log.warning("buffer model loading failed (%s) - trying the file path", exc)
+                return J["BaseOptions"].builder().setModelAssetPath(path).build()
+
+        # HandLandmarker: only setters with primitive/enum parameters. The builder's Integer/Float
+        # setters (numHands, confidences) are left alone - their defaults (1 hand, 0.5) are what we want.
         try:
             HL = A("com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker")
             HLO = A("com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker$HandLandmarkerOptions")
-            base = (J["BaseOptions"].builder()
-                    .setModelAssetBuffer(self._map_model(os.path.join(self.models_dir, "hand_landmarker.task")))
-                    .build())
-            opts = (HLO.builder().setBaseOptions(base).setRunningMode(J["RunningMode"].VIDEO)
-                    .setNumHands(1).setMinHandDetectionConfidence(0.5)
-                    .setMinHandPresenceConfidence(0.5).setMinTrackingConfidence(0.5).build())
+            opts = (HLO.builder().setBaseOptions(base_options(hand_path))
+                    .setRunningMode(J["RunningMode"].VIDEO).build())
             self._hands = HL.createFromOptions(J["ctx"], opts)
             self._hin = SharedBuffer(os.path.join(self.work_dir, "hand_in.rgba"), nbytes, java=True)
             self.has_hands = True
         except Exception as exc:
             log.exception("HandLandmarker init failed")
-            errors.append("hands: %s" % exc)
+            errors.append("hands: " + self._why(exc))
         try:
             IS = A("com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenter")
             ISO = A("com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenter$ImageSegmenterOptions")
-            base = (J["BaseOptions"].builder()
-                    .setModelAssetBuffer(self._map_model(os.path.join(self.models_dir, "selfie_segmenter.tflite")))
-                    .build())
-            opts = (ISO.builder().setBaseOptions(base).setRunningMode(J["RunningMode"].VIDEO)
+            opts = (ISO.builder().setBaseOptions(base_options(seg_path)).setRunningMode(J["RunningMode"].VIDEO)
                     .setOutputConfidenceMasks(True).setOutputCategoryMask(False).build())
             self._seg = IS.createFromOptions(J["ctx"], opts)
             self._sin = SharedBuffer(os.path.join(self.work_dir, "seg_in.rgba"), nbytes, java=True)
@@ -502,7 +524,7 @@ class AndroidTasksBackend(VisionBackend):
             self.has_seg = True
         except Exception as exc:
             log.exception("ImageSegmenter init failed")
-            errors.append("segmentation: %s" % exc)
+            errors.append("segmentation: " + self._why(exc))
         self.reason = "; ".join(errors)
 
     def detect_hand(self, rgb, ts_ms):
@@ -801,12 +823,14 @@ class InvisibilityEngine:
         self.manual_invisible = False
         self._hand_w = self._seg_w = None
         self._hand_seq = self._seg_seq = 0
+        self._hand_label = "none"
         self._prob = None                 # latest raw person probability
         self._m_smooth = None
         self._have_mask = False
         self._idx = 0
         self._t_prev = None
-        self._calib_until = 0.0
+        self._calib_t0 = None             # classic mode: start of the step-aside countdown
+        self._phase = "none"
         self._move_hits = 0
         self._k_expand = None
         self._k_shape = None
@@ -824,7 +848,7 @@ class InvisibilityEngine:
         if self.backend.has_seg:
             self._seg_w = _Worker("seg-worker", self._seg_job)
             self._seg_w.start()
-        self._calib_until = time.monotonic() + self.cfg.calib_seconds
+        self._calib_t0 = None
         log.info("engine started, backend=%s hands=%s seg=%s %s", self.backend.name,
                  self.backend.has_hands, self.backend.has_seg, self.backend.reason)
 
@@ -844,7 +868,7 @@ class InvisibilityEngine:
         self.bg.reset()
         self._m_smooth = None
         self._move_hits = 0
-        self._calib_until = time.monotonic() + self.cfg.calib_seconds
+        self._calib_t0 = None
 
     def reset_all(self):
         """Fresh start (camera switched): background, gesture state and fade."""
@@ -885,11 +909,11 @@ class InvisibilityEngine:
                 if flag == "has_seg":
                     self.bg.reset()
                     self._m_smooth = None
-                    self._calib_until = now + self.cfg.calib_seconds
+                    self._calib_t0 = None
 
     # -- per frame ---------------------------------------------------------- #
     def _ml_shape(self, h, w):
-        side = self.cfg.ml_long_side
+        side = min(self.cfg.ml_long_side, max(h, w))
         if h >= w:
             return side, max(32, int(round(w * side / h)))
         return max(32, int(round(h * side / w))), side
@@ -943,7 +967,7 @@ class InvisibilityEngine:
 
     def _classic_person(self, small, now):
         """No segmentation model: difference to the learned background."""
-        if not self.bg.ready or now < self._calib_until:
+        if not self.bg.ready or self._phase != "done":
             return np.zeros(small.shape[:2], np.float32)
         diff = cv2.absdiff(small, self.bg.small8).max(axis=2)
         m = (diff > 30).astype(np.uint8) * 255
@@ -1043,6 +1067,7 @@ class InvisibilityEngine:
             res, seq = self._hand_w.latest()
             if seq != self._hand_seq:
                 self._hand_seq = seq
+                self._hand_label = res if res else "none"
                 self.tracker.update(None if res in (None, "none") else res, now)
         prob_new = None
         if self._seg_w is not None:
@@ -1053,6 +1078,22 @@ class InvisibilityEngine:
                     prob_new = res
                     self._have_mask = True
         target = self.tracker.invisible if self.backend.has_hands else self.manual_invisible
+
+        # --- classic mode: step-aside countdown, then capture the empty scene ---
+        phase, countdown = "none", 0.0
+        if not self.backend.has_seg:
+            if self._calib_t0 is None:
+                self._calib_t0 = now
+            el = now - self._calib_t0
+            if el < self.cfg.calib_delay:
+                phase, countdown = "wait", self.cfg.calib_delay - el
+            elif el < self.cfg.calib_delay + self.cfg.calib_learn:
+                phase = "learn"
+            else:
+                phase = "done"
+            if phase != "done":
+                target = False
+        self._phase = phase
 
         # --- person matte ---
         if self.backend.has_seg:
@@ -1071,8 +1112,8 @@ class InvisibilityEngine:
 
         # --- background learning (only while fully visible) ---
         reset_reason = None
-        classic_learning = (not self.backend.has_seg) and now < self._calib_until
-        can_learn = (self._have_mask or not self.backend.has_seg)
+        classic_learning = phase == "learn"
+        can_learn = (self._have_mask or not self.backend.has_seg) and phase != "wait"
         if self.progress <= 0.001 and not target and can_learn and self._idx % self.cfg.bg_every == 0:
             moving = None
             if self._prev_small is not None and self._prev_small.shape == small.shape:
@@ -1091,7 +1132,7 @@ class InvisibilityEngine:
                     self.bg.reset()
                     self._m_smooth = None
                     self._move_hits = 0
-                    self._calib_until = now + self.cfg.calib_seconds
+                    self._calib_t0 = None
                     reset_reason = "camera_moved"
                 suspicious = self._move_hits > 0 or moved
             if not suspicious:
@@ -1113,6 +1154,7 @@ class InvisibilityEngine:
             "invisible": bool(target),
             "progress": float(self.progress),
             "hand": self.tracker.hand if self.backend.has_hands else "manual",
+            "hand_label": self._hand_label if self.backend.has_hands else "none",
             "coverage": self.bg.coverage,
             "bg_ready": self.bg.ready,
             "backend": self.backend.name,
@@ -1120,6 +1162,8 @@ class InvisibilityEngine:
             "has_seg": self.backend.has_seg,
             "ml_fps": float(self._seg_w.fps.value) if self._seg_w is not None else 0.0,
             "reset": reset_reason,
-            "calibrating": (not self.bg.ready) or (classic_learning),
+            "calibrating": (not self.bg.ready) or phase in ("wait", "learn"),
+            "calib_phase": phase,
+            "calib_countdown": float(countdown),
         }
         return frame, info

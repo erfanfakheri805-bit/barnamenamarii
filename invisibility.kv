@@ -5,7 +5,8 @@
 
 # ---------------------------------------------------------------------------
 #  Invisibility AR  -  theme: background #0F172A, accent #38BDF8, text #FFFFFF
-#  All visible text is Persian and comes from app.t(...) (shaped + RTL ordered).
+#  All visible text is Persian and comes from app.t(...) / app.tw(...) (shaped + RTL ordered).
+#  Cards are BoxLayouts: their children always stay INSIDE the card.
 # ---------------------------------------------------------------------------
 
 <Label>:
@@ -60,7 +61,7 @@
 
 <ChipButton>:
     size_hint_y: None
-    height: dp(44)
+    height: dp(46)
     font_size: sp(15)
     halign: 'center'
     valign: 'middle'
@@ -126,6 +127,23 @@
             width: dp(3.5)
             cap: 'round'
 
+<CaptionLabel@Label>:
+    font_size: sp(12)
+    color: 1, 1, 1, 0.85
+    size_hint_y: None
+    height: dp(18)
+    halign: 'center'
+    valign: 'middle'
+    text_size: self.size
+
+<StepLabel@Label>:
+    font_size: sp(15)
+    halign: 'right'
+    valign: 'middle'
+    text_size: self.width, None
+    size_hint_y: None
+    height: self.texture_size[1] + dp(8)
+
 # ---------------------------------------------------------------------------
 <LoadingScreen>:
     name: 'loading'
@@ -180,11 +198,9 @@
             disabled: not app.error_mode
             ChipButton:
                 text: app.t('open_settings')
-                pos_hint: {'center_y': .5}
                 on_release: app.open_app_settings()
             ChipButton:
                 text: app.t('retry')
-                pos_hint: {'center_y': .5}
                 on_release: app.retry_boot()
 
 # ---------------------------------------------------------------------------
@@ -200,96 +216,113 @@
         PreviewView:
             id: preview
             size_hint: 1, 1
+            pos_hint: {'x': 0, 'y': 0}
 
-        # ---- top bar (RTL: hand state on the right, tools on the left) -------
-        IconButton:
-            id: gear_btn
-            source: app.asset('icons', 'settings.png')
-            size_hint: None, None
-            size: dp(46), dp(46)
-            pos_hint: {'x': .04, 'top': .985}
-            bg_color: 0.06, 0.09, 0.16, 0.74
-            ring_color: 1, 1, 1, 0.12
-            icon_px: dp(24)
-            on_release: app.toggle_sheet()
-        RoundedCard:
-            id: fps_chip
-            size_hint: None, None
-            size: dp(136), dp(34)
-            x: gear_btn.right + dp(8)
-            top: gear_btn.top - dp(6)
-            radius: dp(17)
-            bg_color: 0.06, 0.09, 0.16, 0.66
-            Label:
-                text: app.fps_text
-                font_size: sp(12.5)
-                color: 1, 1, 1, 0.92
-        StateChip:
-            id: state_chip
-            size_hint: None, None
-            size: dp(160), dp(46)
-            pos_hint: {'right': .96, 'top': .985}
-            radius: dp(23)
-            bg_color: app.state_color
-            border_color: 1, 1, 1, 0.12
-            on_release: app.toggle_manual()
-            BoxLayout:
-                padding: dp(16), dp(7), dp(12), dp(7)
-                spacing: dp(8)
+        # ================= top bar: tools | fps | ... | hand state =================
+        BoxLayout:
+            id: top_bar
+            size_hint: 1, None
+            height: dp(62)
+            pos_hint: {'x': 0, 'top': 1}
+            padding: dp(12), dp(10), dp(12), dp(8)
+            spacing: dp(8)
+            IconButton:
+                id: gear_btn
+                source: app.asset('icons', 'settings.png')
+                size_hint: None, None
+                size: dp(44), dp(44)
+                bg_color: 0.06, 0.09, 0.16, 0.74
+                ring_color: 1, 1, 1, 0.12
+                icon_px: dp(24)
+                on_release: app.toggle_sheet()
+            RoundedCard:
+                size_hint: None, None
+                size: dp(104), dp(34)
+                pos_hint: {'center_y': .5}
+                radius: dp(17)
+                bg_color: 0.06, 0.09, 0.16, 0.66
                 Label:
-                    text: app.state_text
-                    font_name: app.font_bold
-                    font_size: sp(17)
-                    halign: 'right'
-                    valign: 'middle'
-                    text_size: self.size
-                    color: app.state_fg
-                Image:
-                    source: app.state_icon
-                    size_hint: None, 1
-                    width: dp(30)
-                    mipmap: True
+                    text: app.fps_text
+                    font_size: sp(12)
+                    color: 1, 1, 1, 0.92
+            Widget:
+            StateChip:
+                size_hint: None, None
+                size: dp(150), dp(44)
+                pos_hint: {'center_y': .5}
+                radius: dp(22)
+                bg_color: app.state_color
+                border_color: 1, 1, 1, 0.12
+                on_release: app.toggle_manual()
+                BoxLayout:
+                    padding: dp(14), dp(6), dp(10), dp(6)
+                    spacing: dp(8)
+                    Label:
+                        text: app.state_text
+                        font_name: app.font_bold
+                        font_size: sp(16)
+                        halign: 'right'
+                        valign: 'middle'
+                        text_size: self.size
+                        color: app.state_fg
+                    Image:
+                        source: app.state_icon
+                        size_hint: None, 1
+                        width: dp(30)
+                        mipmap: True
 
-        # ---- hint chip --------------------------------------------------------
-        RoundedCard:
-            id: hint_chip
+        # ================= coach: always says what to do next =====================
+        Panel:
+            id: coach
+            orientation: 'horizontal'
             size_hint: None, None
-            size: min(root.width - dp(32), dp(360)), hint_label.texture_size[1] + dp(22)
-            pos_hint: {'center_x': .5, 'top': .915}
-            radius: dp(16)
-            bg_color: 0.06, 0.09, 0.16, 0.72
-            opacity: 1 if app.hint_text else 0
+            width: min(root.width - dp(28), dp(380))
+            height: max(coach_label.texture_size[1] + dp(24), dp(58))
+            pos_hint: {'center_x': .5}
+            top: top_bar.y - dp(4)
+            padding: dp(14), dp(10), dp(12), dp(10)
+            spacing: dp(10)
+            radius: dp(18)
+            bg_color: 0.06, 0.09, 0.16, 0.82
+            opacity: 1 if app.coach_text else 0
             Label:
-                id: hint_label
-                text: app.hint_text
-                font_size: sp(13.5)
-                halign: 'center'
+                id: coach_label
+                text: app.coach_text
+                font_size: sp(15)
+                halign: 'right'
                 valign: 'middle'
-                text_size: self.width - dp(24), None
-                size_hint: 1, 1
+                text_size: self.width, None
+            Image:
+                source: app.coach_icon
+                size_hint: None, None
+                size: dp(38), dp(38)
+                pos_hint: {'center_y': .5}
+                mipmap: True
 
-        # ---- recording timer --------------------------------------------------
-        RoundedCard:
-            id: timer_chip
+        # ================= manual button (only without the hand model) ============
+        AccentButton:
+            id: manual_btn
             size_hint: None, None
-            size: dp(120), dp(38)
+            size: dp(200), dp(52)
             pos_hint: {'center_x': .5}
-            y: dock.top + dp(12)
-            radius: dp(19)
-            bg_color: app.c_rec[0], app.c_rec[1], app.c_rec[2], 0.94
-            opacity: 1 if app.recording else 0
-            Label:
-                text: app.timer_text
-                font_name: app.font_bold
-                font_size: sp(16)
+            y: bottom_bar.top + dp(14)
+            text: app.manual_text
+            font_name: app.font_bold
+            font_size: sp(18)
+            opacity: 1 if app.classic_mode else 0
+            disabled: not app.classic_mode
+            on_release: app.toggle_manual()
 
-        # ---- toast ------------------------------------------------------------
-        RoundedCard:
+        # ================= toast ===================================================
+        Panel:
             id: toast
+            orientation: 'vertical'
             size_hint: None, None
-            size: min(root.width - dp(40), dp(340)), toast_label.texture_size[1] + dp(26)
+            width: min(root.width - dp(40), dp(340))
+            height: toast_label.texture_size[1] + dp(28)
             pos_hint: {'center_x': .5}
-            y: dock.top + dp(62)
+            y: bottom_bar.top + dp(76)
+            padding: dp(14), dp(12)
             radius: dp(16)
             bg_color: 0.12, 0.16, 0.23, 0.97
             border_color: 1, 1, 1, 0.10
@@ -300,143 +333,163 @@
                 font_size: sp(14.5)
                 halign: 'center'
                 valign: 'middle'
-                text_size: self.width - dp(28), None
-                size_hint: 1, 1
+                text_size: self.width, None
 
-        # ---- first-run orientation confirmation -------------------------------
-        RoundedCard:
-            id: orient_card
-            size_hint: None, None
-            size: min(root.width - dp(28), dp(380)), dp(132)
-            pos_hint: {'center_x': .5}
-            y: dock.top + dp(14)
-            radius: dp(24)
-            bg_color: 0.07, 0.11, 0.19, 0.97
-            border_color: app.c_accent[0], app.c_accent[1], app.c_accent[2], 0.45
-            opacity: app.orient_card_open * (1 - app.sheet_open)
-            disabled: app.orient_card_open < 0.5 or app.sheet_open > 0.5
-            BoxLayout:
-                orientation: 'vertical'
-                padding: dp(16)
-                spacing: dp(10)
-                Label:
-                    text: app.t('orient_q')
-                    font_name: app.font_bold
-                    font_size: sp(16)
-                    halign: 'right'
-                    valign: 'middle'
-                    text_size: self.size
-                BoxLayout:
-                    spacing: dp(10)
-                    size_hint_y: None
-                    height: dp(44)
-                    ChipButton:
-                        text: app.t('orient_no')
-                        on_release: app.orient_next()
-                    ChipButton:
-                        text: app.t('orient_yes')
-                        on_release: app.orient_ok()
-
-        # ---- manual toggle (only when no hand model could be loaded) ---------
-        AccentButton:
-            id: manual_btn
-            size_hint: None, None
-            size: dp(150), dp(44)
-            x: dock.x + dp(4)
-            y: dock.top + dp(12)
-            text: app.manual_text
-            font_name: app.font_bold
-            opacity: 1 if app.classic_mode else 0
-            disabled: not app.classic_mode
-            on_release: app.toggle_manual()
-
-        # ---- orientation sheet ------------------------------------------------
-        RoundedCard:
+        # ================= settings sheet ===========================================
+        Panel:
             id: sheet
+            orientation: 'vertical'
             size_hint: None, None
-            size: min(root.width - dp(28), dp(380)), dp(348)
+            size: min(root.width - dp(28), dp(380)), dp(470)
             pos_hint: {'center_x': .5}
-            y: dock.top + dp(14)
+            y: bottom_bar.top + dp(14)
+            padding: dp(16)
+            spacing: dp(10)
             radius: dp(24)
-            bg_color: 0.07, 0.11, 0.19, 0.97
+            bg_color: 0.07, 0.11, 0.19, 0.98
             border_color: 1, 1, 1, 0.10
             opacity: app.sheet_open
-            disabled: app.sheet_open < 0.5
+            Label:
+                text: app.t('sheet_title')
+                font_name: app.font_bold
+                font_size: sp(17)
+                halign: 'right'
+                valign: 'middle'
+                text_size: self.size
+                size_hint_y: None
+                height: dp(30)
+            ChipButton:
+                text: app.t('help')
+                on_release: app.show_help()
+            ChipButton:
+                text: app.t('orient_rotate')
+                on_release: app.orient_rotate()
+            ChipButton:
+                text: app.t('orient_mirror')
+                on_release: app.orient_mirror()
+            ChipButton:
+                text: app.t('orient_flip')
+                on_release: app.orient_flip()
+            ChipButton:
+                text: app.t('close')
+                on_release: app.toggle_sheet()
+            Label:
+                text: app.diag_text
+                font_name: 'Roboto'
+                font_size: sp(10)
+                color: app.c_muted
+                halign: 'left'
+                valign: 'top'
+                text_size: self.width, self.height
+
+        # ================= bottom bar: background | record | flip camera ===========
+        RoundedCard:
+            id: bottom_bar
+            orientation: 'horizontal'
+            size_hint: None, None
+            size: min(root.width - dp(24), dp(400)), dp(108)
+            pos_hint: {'center_x': .5}
+            y: dp(14)
+            padding: dp(10), dp(8), dp(10), dp(6)
+            spacing: dp(6)
+            radius: dp(30)
+            bg_color: 0.06, 0.09, 0.16, 0.82
+            border_color: 1, 1, 1, 0.09
             BoxLayout:
                 orientation: 'vertical'
-                padding: dp(16)
-                spacing: dp(10)
-                Label:
-                    text: app.t('orient_title')
-                    font_name: app.font_bold
-                    font_size: sp(17)
-                    halign: 'right'
-                    valign: 'middle'
-                    text_size: self.size
-                    size_hint_y: None
-                    height: dp(30)
-                ChipButton:
-                    text: app.t('orient_rotate')
-                    on_release: app.orient_rotate()
-                ChipButton:
-                    text: app.t('orient_mirror')
-                    on_release: app.orient_mirror()
-                ChipButton:
-                    text: app.t('orient_flip')
-                    on_release: app.orient_flip()
-                ChipButton:
-                    text: app.t('close')
-                    on_release: app.toggle_sheet()
-                Label:
-                    text: app.diag_text
-                    font_name: 'Roboto'
-                    font_size: sp(10)
-                    color: app.c_muted
-                    halign: 'left'
-                    valign: 'top'
-                    text_size: self.width, None
-                    size_hint_y: None
-                    height: self.texture_size[1] + dp(4)
+                AnchorLayout:
+                    anchor_x: 'center'
+                    anchor_y: 'center'
+                    IconButton:
+                        source: app.asset('icons', 'reset.png')
+                        size_hint: None, None
+                        size: dp(54), dp(54)
+                        bg_color: 1, 1, 1, 0.08
+                        ring_color: 1, 1, 1, 0.12
+                        icon_px: dp(28)
+                        disabled: app.busy
+                        on_release: app.reset_background()
+                CaptionLabel:
+                    text: app.t('cap_bg')
+            BoxLayout:
+                orientation: 'vertical'
+                AnchorLayout:
+                    anchor_x: 'center'
+                    anchor_y: 'center'
+                    RecordButton:
+                        id: rec_btn
+                        size_hint: None, None
+                        size: dp(70), dp(70)
+                        disabled: app.busy
+                        on_release: app.toggle_record()
+                CaptionLabel:
+                    text: app.rec_caption
+                    color: (app.c_rec[0], app.c_rec[1], app.c_rec[2], 1) if app.recording else (1, 1, 1, 0.85)
+                    font_name: app.font_bold if app.recording else app.font_name
+                    font_size: sp(14) if app.recording else sp(12)
+            BoxLayout:
+                orientation: 'vertical'
+                AnchorLayout:
+                    anchor_x: 'center'
+                    anchor_y: 'center'
+                    IconButton:
+                        source: app.asset('icons', 'flip.png')
+                        size_hint: None, None
+                        size: dp(54), dp(54)
+                        bg_color: 1, 1, 1, 0.08
+                        ring_color: 1, 1, 1, 0.12
+                        icon_px: dp(28)
+                        disabled: app.recording or app.busy
+                        on_release: app.flip_camera()
+                CaptionLabel:
+                    text: app.t('cap_flip')
 
-        # ---- bottom dock ------------------------------------------------------
-        RoundedCard:
-            id: dock
-            size_hint: None, None
-            size: min(root.width - dp(28), dp(380)), dp(94)
-            pos_hint: {'center_x': .5}
-            y: dp(20)
-            radius: dp(32)
-            bg_color: 0.06, 0.09, 0.16, 0.80
-            border_color: 1, 1, 1, 0.09
-            IconButton:
-                source: app.asset('icons', 'reset.png')
+        # ================= first-run guide =========================================
+        Overlay:
+            id: onboard
+            size_hint: 1, 1
+            pos_hint: {'x': 0, 'y': 0}
+            anchor_x: 'center'
+            anchor_y: 'center'
+            opacity: app.onboard_open
+            canvas.before:
+                Color:
+                    rgba: 0.02, 0.04, 0.09, 0.82
+                Rectangle:
+                    pos: self.pos
+                    size: self.size
+            RoundedCard:
+                orientation: 'vertical'
                 size_hint: None, None
-                size: dp(56), dp(56)
-                pos_hint: {'center_y': .5}
-                x: dock.x + dp(24)
-                bg_color: 1, 1, 1, 0.07
-                ring_color: 1, 1, 1, 0.10
-                icon_px: dp(28)
-                disabled: app.busy
-                on_release: app.reset_background()
-            RecordButton:
-                id: rec_btn
-                size_hint: None, None
-                size: dp(74), dp(74)
-                pos_hint: {'center_x': .5, 'center_y': .5}
-                disabled: app.busy
-                on_release: app.toggle_record()
-            IconButton:
-                source: app.asset('icons', 'flip.png')
-                size_hint: None, None
-                size: dp(56), dp(56)
-                pos_hint: {'center_y': .5}
-                right: dock.right - dp(24)
-                bg_color: 1, 1, 1, 0.07
-                ring_color: 1, 1, 1, 0.10
-                icon_px: dp(28)
-                disabled: app.recording or app.busy
-                on_release: app.flip_camera()
+                size: min(root.width - dp(32), dp(360)), min(root.height - dp(40), dp(530))
+                padding: dp(18)
+                spacing: dp(8)
+                radius: dp(26)
+                bg_color: 0.07, 0.11, 0.19, 0.99
+                border_color: app.c_accent[0], app.c_accent[1], app.c_accent[2], 0.5
+                Label:
+                    text: app.t('onb_title')
+                    font_name: app.font_bold
+                    font_size: sp(22)
+                    size_hint_y: None
+                    height: dp(40)
+                StepLabel:
+                    text: app.tw('onb_1', 28)
+                StepLabel:
+                    text: app.tw('onb_2', 28)
+                StepLabel:
+                    text: app.tw('onb_3', 28)
+                StepLabel:
+                    text: app.tw('onb_4', 28)
+                    color: app.c_muted
+                    font_size: sp(13.5)
+                Widget:
+                AccentButton:
+                    text: app.t('onb_start')
+                    font_name: app.font_bold
+                    size_hint_y: None
+                    height: dp(52)
+                    on_release: app.close_onboarding()
 
 # ---------------------------------------------------------------------------
 ScreenManager:

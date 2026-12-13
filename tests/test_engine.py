@@ -254,11 +254,14 @@ def test_scenarios():
     assert resets and 3.0 < resets[0] < 5.6, resets
     print("    reset detected %.1fs after the move" % (resets[0] - 3.0))
 
-    print("  no MediaPipe (classic mode): calibrate, then manual toggle")
+    print("  no MediaPipe (classic mode): countdown, capture the empty scene, then manual toggle")
     def enters(f, t, h, w):
-        return np.zeros(f.shape[:2], np.uint8) if t < 3.6 else draw_person(f, w // 2, h // 2, scale)
-    log, _ = _scenario(1280, 720, 7.0, lambda t: None, enters, backend=ae.NullBackend("test"),
-                       manual=lambda t: t > 5.0)
+        return np.zeros(f.shape[:2], np.uint8) if t < 7.2 else draw_person(f, w // 2, h // 2, scale)
+    log, _ = _scenario(1280, 720, 11.0, lambda t: None, enters, backend=ae.NullBackend("test"),
+                       manual=lambda t: t > 9.0)
+    phases = [x[1]["calib_phase"] for x in log]
+    assert phases[0] == "wait" and "learn" in phases and phases[-1] == "done", (phases[0], phases[-1])
+    assert log[0][1]["calib_countdown"] > 3.0
     assert log[-1][1]["progress"] > 0.99 and _core_error(log[-1]) < 6
     print("    ok (error %.2f)" % _core_error(log[-1]))
 
